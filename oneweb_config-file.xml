@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:api-gateway="http://www.mulesoft.org/schema/mule/api-gateway"
+	xmlns:scripting="http://www.mulesoft.org/schema/mule/scripting"
+xmlns:http="http://www.mulesoft.org/schema/mule/http"
+xmlns="http://www.mulesoft.org/schema/mule/core"
+xmlns:logger="http://www.mulesoft.org/schema/mule/logger"
+xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xsi:schemaLocation="
+http://www.mulesoft.org/schema/mule/scripting http://www.mulesoft.org/schema/mule/scripting/current/mule-scripting.xsd 
+http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/logger http://www.mulesoft.org/schema/mule/logger/current/mule-logger.xsd
+http://www.mulesoft.org/schema/mule/api-gateway http://www.mulesoft.org/schema/mule/api-gateway/current/mule-api-gateway.xsd">
+
+    <!-- Listener config -->
+    <http:listener-config name="HTTP_Listener_Config">
+        <http:listener-connection host="0.0.0.0" port="8084" />
+    </http:listener-config>
+
+    <!-- Request config for OAuth2 -->
+    <http:request-config name="OneWeb_OAuth_Config">
+        <http:request-connection host="auth.oneweb.net" port="443" protocol="HTTPS" />
+    </http:request-config>
+
+    <!-- Request config for OneWeb usage API (no auth here, token added at runtime) -->
+    <http:request-config name="OneWeb_API_Config">
+        <http:request-connection host="api.oneweb.net" port="443" protocol="HTTPS" />
+    </http:request-config>
+
+    <!--  Flow 1: Get OAuth2 Token -->
+    <api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="21a1feb8-1fe0-4796-b24e-8658d80d1514" flowRef="mute-terminal-flow" />
+	<api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="c2e6af40-b872-47fe-9bc9-554e8e4fe98d" flowRef="usage-event-listener-flow" />
+	<api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="0c780bb3-952f-4a84-848e-623779787b7e" flowRef="get:\event\eventTypes\AdditionalExamples\BillingThresholdsEvents:geo-notification-management-exp-config" />
+	<api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="5510f411-ecda-420a-8214-8476d6992251" flowRef="post:\subscription\(subscriptionId)\suspend:geo-notification-management-exp-config" />
+	<api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="e9d798f2-8749-42fa-a083-1a531a0e06c3" flowRef="billingManagement.api_-main" />
+	<api-gateway:autodiscovery apiId="20480087" ignoreBasePath="true" doc:name="API Autodiscovery" doc:id="4157b00e-62d0-4443-aed6-745d2e7c9d94" flowRef="usage-event-listener-flow" />
+	<flow name="get-oneweb-token-flow">
+        <http:request method="GET" config-ref="OneWeb_OAuth_Config"
+                      url="https://onewebcapping-1h4pt.5sc6y6-2.usa-e2.cloudhub.io/" doc:name="Get Token">
+            <http:body><![CDATA[
+                grant_type=client_credentials&
+                client_id=b2e0a219bb7e4e39bdceb4e2be15c2f1&
+                client_secret=B7B9e42B5fae41b58121DBc570B67774
+            ]]></http:body>
+        </http:request>
+
+        <logger level="INFO" message="Received token: #[payload.access_token]" />
+
+        <!-- Set access_token into a flow variable -->
+	<scripting:execute engine="groovy" doc:name="Extract Token">
+    	<scripting:code><![CDATA[
+        	import groovy.json.JsonSlurper
+        	def jsonSlurper = new JsonSlurper()
+        	def parsed = jsonSlurper.parseText(payload)
+        	return parsed.access_token
+        	]]>
+   		</scripting:code>
+	</scripting:execute>
+    </flow>
+
+    <!-- Flow 2: Main API – Call Usage Snapshot with Token -->
+    <flow name="retrieve-usage-snapshot-flow">
+        <http:listener path="/usage" config-ref="HTTP_Listener_Config" allowedMethods="GET" />
+
+        <logger level="INFO" message="Calling OneWeb Usage API..." />
+
+        <!-- 🔁 Subflow: Call OAuth2 token generator -->
+        <flow-ref name="get-oneweb-token-flow" doc:name="Get Access Token" />
+
+        <set-variable variableName="accessToken" value="#[payload]" />
+
+        <!-- Optional: Log token -->
+        <logger level="DEBUG" message="Access Token: #[vars.accessToken]" />
+
+        <!-- Build parameters -->
+        <set-variable variableName="productIds" value="site123,site456"/>
+        <set-variable variableName="unit" value="GB"/>
+
+        <!-- 🌐 API Call to OneWeb usage snapshot -->
+        <http:request method="GET" config-ref="OneWeb_API_Config"
+                      url="https://api.oneweb.net/billing/consumption/usage-snapshot"
+                      doc:name="Call OneWeb API">
+            <http:query-params><![CDATA[#[{
+                siteProductIds: vars.productIds,
+                unitOfMeasure: vars.unit
+            }]]]>
+            </http:query-params>
+        </http:request>
+
+        <logger level="INFO" message="OneWeb Response: #[payload]" />
+
+        <!-- Optional: Return cleaner JSON -->
+        <scripting:execute engine="groovy" doc:name="Format Response">
+    <scripting:code><![CDATA[
+        import groovy.json.JsonBuilder
+        
+        def response = [
+            status: "success",
+            snapshot: payload
+        ]
+        
+        def json = new JsonBuilder(response)
+        return json.toString()
+    ]]></scripting:code>
+</scripting:execute>
+    </flow>
+       <!-- 2. Webhook Listener Flow -->
+   <flow name="usage-event-listener-flow">
+       <http:listener doc:name="Usage Event Listener"
+                      config-ref="HTTP_Listener_Config"
+                      path="/usage-webhook"
+                      allowedMethods="POST"/>
+       <logger level="INFO" message="Received event: #[payload]" />
+       <choice>
+    <when expression="#[(payload.eventType default '') == 'CycleUsageConsumptionThresholdEvent' and (payload.event.crossedThreshold default '') == '100']">
+        <set-variable variableName="imei" value="#[payload.event.imei]" />
+        <flow-ref name="mute-terminal-flow" />
+    </when>
+</choice>
+       
+   </flow>
+   <!-- 3. Flow to Mute Terminal -->
+   
+  <flow name="mute-terminal-flow">
+  <http:listener config-ref="HTTP_Listener_Config" path="/mute-terminal" doc:name="HTTP Listener"/>
+
+        <set-variable variableName="headers" value="#[{'Authorization': 'Bearer ' ++ vars.access_token, 'Content-Type': 'application/json'}]"/> 
+        <set-variable variableName="imei" value="#[payload.imei]"/>
+		<set-variable variableName="timestamp" value="#[now()]"/>   
+    <try>
+        <http:request method="POST"
+                     path="/user-terminal/mute"
+                     config-ref="OneWeb_API_Config"
+                     doc:name="Mute Terminal">
+            <http:body>#[{ 'imei': vars.imei, 'duration': 24 }]</http:body>
+            <http:headers>#[vars.headers]</http:headers>
+        </http:request>
+        
+        <logger level="INFO" message="Terminal muted for IMEI: #[vars.imei] for 24 hours." />
+        <set-payload value="Terminal muted successfully." />
+        
+        <error-handler>
+            <on-error-continue type="ANY">
+                <logger level="ERROR" message="Error muting terminal: #[error.description]" />
+                <set-payload value="Failed to mute terminal." />
+            </on-error-continue>
+        </error-handler>
+    </try>  
+</flow>
+</mule>
